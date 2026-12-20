@@ -1,8 +1,10 @@
 import streamlit as st
-import google.generativeai as genai
+from google import genai
 import tempfile
 import os
 import time
+
+DEFAULT_TRANSCRIPTION_MODEL = "gemini-transcribe-1"
 
 # [系統參數設定]
 st.set_page_config(page_title="戰術語音轉譯中樞", page_icon="🎙️", layout="centered")
@@ -16,19 +18,22 @@ if not api_key:
 
 if api_key:
     try:
-        genai.configure(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
-        # [模型偵查] 動態取得目前 API Key 可用且支援 generateContent 的模型
-        available_models = sorted(
-            m.name
-            for m in genai.list_models()
-            if 'generateContent' in m.supported_generation_methods
-        )
+        # 專用語音模型走 Interactions；其他模型沿用 generateContent。
+        available_models = sorted({
+            m.name.removeprefix("models/")
+            for m in client.models.list()
+            if m.name and (
+                m.name.removeprefix("models/") == DEFAULT_TRANSCRIPTION_MODEL
+                or "generateContent" in (m.supported_actions or [])
+            )
+        })
 
         if not available_models:
-            raise RuntimeError("目前 API Key 找不到可用的 generateContent 模型。")
+            raise RuntimeError("目前 API Key 找不到可用的 Gemini 轉譯模型。")
 
-        # 保留既有使用習慣：優先將 3.1 Flash Lite 設為預設值，但不再鎖死模型
+        # 若 API 未列出專用語音模型，沿用原有備選順序。
         priorities = [
             "gemini-3.1-flash-lite",
             "3.1-flash-lite",
@@ -36,16 +41,18 @@ if api_key:
             "2.5-flash",
         ]
 
-        default_model = ""
-        for keyword in priorities:
-            stable_matches = [
-                model_name
-                for model_name in available_models
-                if keyword in model_name.lower() and "preview" not in model_name.lower()
-            ]
-            if stable_matches:
-                default_model = stable_matches[0]
-                break
+        default_model = DEFAULT_TRANSCRIPTION_MODEL if DEFAULT_TRANSCRIPTION_MODEL in available_models else ""
+        if not default_model:
+            st.warning("目前的 API Key 未列出 Gemini Transcribe 1，請從下方選擇其他模型。")
+            for keyword in priorities:
+                stable_matches = [
+                    model_name
+                    for model_name in available_models
+                    if keyword in model_name.lower() and "preview" not in model_name.lower()
+                ]
+                if stable_matches:
+                    default_model = stable_matches[0]
+                    break
 
         # 若只有 preview 或新型號，仍從現有清單中選出合理預設值
         if not default_model:
@@ -66,8 +73,8 @@ if api_key:
             "選擇 Gemini 轉譯模型",
             options=available_models,
             index=available_models.index(default_model),
-            format_func=lambda model_name: model_name.removeprefix("models/"),
-            help="此清單會依目前 API Key 可使用且支援 generateContent 的模型動態更新。",
+            key="transcription_model",
+            help="清單依 API Key 可用的模型更新。Gemini Transcribe 1 依音訊原語言轉錄。",
         )
 
         st.info(f"目前使用戰術引擎：`{target_model}`")
@@ -113,23 +120,38 @@ if api_key:
                             tmp_path = tmp_file.name
 
                         # 步驟二：拋轉至 Gemini 雲端
-                        audio_file = genai.upload_file(path=tmp_path)
+                        audio_file = client.files.upload(file=tmp_path)
 
-                        while audio_file.state.name == "PROCESSING":
+                        while audio_file.state == "PROCESSING":
                             time.sleep(1)
-                            audio_file = genai.get_file(audio_file.name)
+                            audio_file = client.files.get(name=audio_file.name)
 
                         # 步驟三：執行精確提取
-                        model = genai.GenerativeModel(model_name=target_model)
-                        prompt = "你是一個精確的逐字稿轉譯員。請分析此檔案內容，並完整轉換為繁體中文逐字稿。絕對不要添加任何額外的解釋、問候或總結。"
-                        response = model.generate_content([prompt, audio_file])
+                        if target_model == DEFAULT_TRANSCRIPTION_MODEL:
+                            # 專用模型只接收音訊；不要沿用通用模型的文字 prompt。
+                            response = client.interactions.create(
+                                model=target_model,
+                                input=[{
+                                    "type": "audio",
+                                    "uri": audio_file.uri,
+                                    "mime_type": audio_file.mime_type,
+                                }],
+                                store=False,
+                            )
+                            transcript = response.output_text
+                        else:
+                            prompt = "你是一個精確的逐字稿轉譯員。請分析此檔案內容，並完整轉換為繁體中文逐字稿。絕對不要添加任何額外的解釋、問候或總結。"
+                            response = client.models.generate_content(
+                                model=target_model, contents=[prompt, audio_file]
+                            )
+                            transcript = response.text
 
                         # [文本縫合]
                         master_transcript += f"### 【檔案：{file.name}】\n"
-                        master_transcript += response.text.strip() + "\n\n---\n\n"
+                        master_transcript += (transcript or "[無可辨識語音]").strip() + "\n\n---\n\n"
 
                         # 步驟四：防爆清理
-                        genai.delete_file(audio_file.name)
+                        client.files.delete(name=audio_file.name)
                         os.unlink(tmp_path)
 
                         # 步驟五：速率控制 (Rate Limit Control)
